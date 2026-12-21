@@ -3,7 +3,39 @@ import * as cheerio from 'cheerio';
 import { AnimeDetailsResponse, AnimeListResponse, EpisodeItem, SeasonItem, SeriesListItem, PlayerSourceItem, TMDBDetails, ScheduleDay, ScheduleItem } from './types';
 import { settingsService } from '@/lib/settingsService';
 import { animeCacheService } from '@/lib/animeCacheService';
-import { FALLBACK_SERIES, FALLBACK_MOVIES, FALLBACK_CARTOONS, FALLBACK_ONGOING } from '@/lib/fallbackCatalog';
+import { FALLBACK_SERIES, FALLBACK_POPULAR, FALLBACK_MOVIES, FALLBACK_CARTOONS, FALLBACK_ONGOING } from '@/lib/fallbackCatalog';
+import {
+  fetchAniListSeries,
+  fetchAniListOngoing,
+  fetchAniListMovies,
+  fetchAniListFamily,
+  fetchAniListByLetter,
+  fetchAniListDetails,
+  fetchAniListUpcoming,
+  fetchAniListSchedule,
+  searchAniList,
+} from '@/lib/anilist';
+
+// Circuit breaker: when upstream Cloudflare challenges this runtime IP, avoid hammering it for 10m.
+let upstreamBlockedUntil = 0;
+const UPSTREAM_COOLDOWN_MS = 10 * 60 * 1000;
+
+export function isUpstreamBlocked(): boolean {
+  return Date.now() < upstreamBlockedUntil;
+}
+
+function isChallengeResponse(data: unknown, status?: number): boolean {
+  if (status === 403 || status === 503) return true;
+  if (typeof data !== 'string') return false;
+  return data.includes('Just a moment...') || data.includes('_cf_chl_opt') || data.includes('challenge-platform');
+}
+
+function markUpstreamBlocked(context: string) {
+  if (!isUpstreamBlocked()) {
+    console.warn(`[Scraper] Upstream Cloudflare challenge detected (${context}); serving live AniList catalog for 10m.`);
+  }
+  upstreamBlockedUntil = Date.now() + UPSTREAM_COOLDOWN_MS;
+}
 
 export const DEFAULT_BASE = 'https://animesalt.cx';
 export let BASE = (process.env.SITE_BASE || process.env.NEXT_PUBLIC_SITE_BASE || DEFAULT_BASE).replace(/\/+$/, '');
@@ -263,105 +295,108 @@ export async function fetchAnimeList(page: number, type: string = 'series'): Pro
     return cached.data;
   }
 
-  await refreshDynamicConfig();
-  console.log(`fetchAnimeList called with page: ${page}, type: ${type}`);
-
-  const payload = new URLSearchParams({ 
-    action: 'torofilm_infinite_scroll', 
-    page: String(page), 
-    per_page: '12', 
-    query_type: 'archive', 
-    post_type: type 
-  });
   let items: SeriesListItem[] = [];
 
-  try {
-    const resp = await http.post(AJAX, payload, { 
-      responseType: 'text', 
-      timeout: 3500,
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-        'Accept': '*/*',
-        'Origin': BASE,
-        'Referer': `${BASE}/series/`,
-        'X-Requested-With': 'XMLHttpRequest',
-        'Sec-Fetch-Dest': 'empty',
-        'Sec-Fetch-Mode': 'cors',
-        'Sec-Fetch-Site': 'same-origin'
-      }
+  if (!isUpstreamBlocked()) {
+    await refreshDynamicConfig();
+    const payload = new URLSearchParams({
+      action: 'torofilm_infinite_scroll',
+      page: String(page),
+      per_page: '12',
+      query_type: 'archive',
+      post_type: type
     });
-    const data = resp.data;
 
-    let html: string | undefined;
-    if (typeof data === 'string' && data.includes('Just a moment...')) {
-      console.warn('[Scraper] Upstream Cloudflare challenge detected on AJAX call');
-    } else if (typeof data === 'object' && data) {
-      const anyData = data as any;
-      if (typeof anyData.html === 'string') html = anyData.html;
-      else if (typeof anyData.data === 'string') html = anyData.data;
-      else if (typeof anyData.content === 'string') html = anyData.content;
-    } else if (typeof data === 'string') {
-      html = data;
-      try { 
-        const parsed = JSON.parse(data); 
-        if (parsed && typeof parsed === 'object') { 
-          if (typeof parsed.html === 'string') html = parsed.html; 
-          else if (typeof parsed.data === 'string') html = parsed.data; 
-          else if (typeof parsed.content === 'string') html = parsed.content; 
-        } 
-      } catch { }
+    try {
+      const resp = await http.post(AJAX, payload, {
+        responseType: 'text',
+        timeout: 3500,
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          'Accept': '*/*',
+          'Origin': BASE,
+          'Referer': `${BASE}/series/`,
+          'X-Requested-With': 'XMLHttpRequest',
+          'Sec-Fetch-Dest': 'empty',
+          'Sec-Fetch-Mode': 'cors',
+          'Sec-Fetch-Site': 'same-origin'
+        }
+      });
+      const data = resp.data;
+      if (isChallengeResponse(data, resp.status)) {
+        markUpstreamBlocked('fetchAnimeList');
+      } else {
+        let html: string | undefined;
+        if (typeof data === 'object' && data) {
+          const anyData = data as any;
+          if (typeof anyData.html === 'string') html = anyData.html;
+          else if (typeof anyData.data === 'string') html = anyData.data;
+          else if (typeof anyData.content === 'string') html = anyData.content;
+        } else if (typeof data === 'string') {
+          html = data;
+          try {
+            const parsed = JSON.parse(data);
+            if (parsed && typeof parsed === 'object') {
+              if (typeof parsed.html === 'string') html = parsed.html;
+              else if (typeof parsed.data === 'string') html = parsed.data;
+              else if (typeof parsed.content === 'string') html = parsed.content;
+            }
+          } catch { }
+        }
+        if (html && !isChallengeResponse(html)) {
+          items = parseAnimeListFromHtml(html);
+        }
+      }
+    } catch (error: any) {
+      console.warn('[Scraper] AJAX call failed:', error?.message || '');
     }
 
-    if (html && !html.includes('Just a moment...')) {
-      items = parseAnimeListFromHtml(html);
-    }
-  } catch (error: any) {
-    console.warn('[Scraper] AJAX call failed:', error?.message || '');
-  }
+    if (items.length === 0 && !isUpstreamBlocked()) {
+      const candidates: string[] = [];
+      if (type === 'movies') {
+        if (page <= 1) candidates.push(`${BASE}/movies/`);
+        candidates.push(`${BASE}/movies/page/${page}/`);
+      } else {
+        if (page <= 1) candidates.push(`${BASE}/series/`);
+        candidates.push(`${BASE}/series/page/${page}/`);
+      }
+      candidates.push(`${BASE}/`);
 
-  if (items.length === 0) {
-    const candidates: string[] = [];
-    if (type === 'movies') {
-      if (page <= 1) candidates.push(`${BASE}/movies/`);
-      candidates.push(`${BASE}/movies/page/${page}/`);
-      candidates.push(`${BASE}/?post_type=movies&_page=${page}`);
-    } else {
-      if (page <= 1) candidates.push(`${BASE}/series/`);
-      candidates.push(`${BASE}/series/page/${page}/`);
-      candidates.push(`${BASE}/?post_type=series&_page=${page}`);
-    }
-    candidates.push(`${BASE}/`);
-
-    for (const url of candidates) {
-      try {
-        const resp = await http.get(url, { responseType: 'text' });
-        const html = String(resp.data || '');
-        if (!html.includes('Just a moment...')) {
+      for (const url of candidates) {
+        try {
+          const resp = await http.get(url, { responseType: 'text' });
+          if (isChallengeResponse(resp.data, resp.status)) {
+            markUpstreamBlocked(`fetchAnimeList:${url}`);
+            break;
+          }
+          const html = String(resp.data || '');
           const parsed = parseAnimeListFromHtml(html);
           if (parsed.length > 0) {
             items = parsed;
             break;
           }
+        } catch (err: any) {
+          console.warn(`[Scraper] Fallback ${url} failed:`, err?.message || '');
         }
-      } catch (err: any) {
-        console.warn(`[Scraper] Fallback ${url} failed:`, err?.message || '');
       }
     }
   }
 
-  // If still empty due to upstream protection, use our curated fallback seed catalog
-  if (items.length === 0) {
-    console.warn(`[Scraper] Serving fallback catalog for type: ${type}`);
-    if (type === 'movies') {
-      items = FALLBACK_MOVIES;
-    } else if (type === 'cartoon') {
-      items = FALLBACK_CARTOONS;
-    } else {
-      items = FALLBACK_SERIES;
-    }
-  } else {
-    // Enrich missing/placeholder images by scraping poster from the series page
+  if (items.length > 0) {
     items = await enrichSeriesPosters(items);
+  } else {
+    // Live AniList fallback (fast, real posters, no Cloudflare block on Vercel)
+    if (type === 'movies') {
+      const ani = await fetchAniListMovies(page, 12);
+      items = ani.items.length > 0 ? ani.items : FALLBACK_MOVIES;
+    } else if (type === 'cartoon') {
+      const ani = await fetchAniListFamily(page, 12);
+      items = ani.items.length > 0 ? ani.items : FALLBACK_CARTOONS;
+    } else {
+      const sort = page >= 3 ? 'POPULARITY_DESC' : page === 2 ? 'UPDATED_AT_DESC' : 'TRENDING_DESC';
+      const ani = await fetchAniListSeries(page === 3 ? 1 : page, 12, sort);
+      items = ani.items.length > 0 ? ani.items : (page >= 3 ? FALLBACK_POPULAR : FALLBACK_SERIES);
+    }
   }
 
   const result: AnimeListResponse = { page, items };
@@ -372,27 +407,33 @@ export async function fetchAnimeList(page: number, type: string = 'series'): Pro
 }
 
 export async function searchAnime(query: string, page: number = 1): Promise<SeriesListItem[]> {
-  try {
-    const { data } = await http.get(`${BASE}/`, { 
-      params: { s: query, paged: page },
-      responseType: 'text' 
-    });
-    const html = String(data || '');
-    let items = (!html.includes('Just a moment...')) ? parseAnimeListFromHtml(html) : [];
-    if (items.length === 0) {
-      const q = query.toLowerCase();
-      items = [...FALLBACK_SERIES, ...FALLBACK_MOVIES, ...FALLBACK_CARTOONS].filter(
-        item => item.title && item.title.toLowerCase().includes(q)
-      );
+  const clean = (query || '').trim();
+  if (!clean) return [];
+
+  if (!isUpstreamBlocked()) {
+    try {
+      const resp = await http.get(`${BASE}/`, {
+        params: { s: clean, paged: page },
+        responseType: 'text'
+      });
+      if (isChallengeResponse(resp.data, resp.status)) {
+        markUpstreamBlocked('searchAnime');
+      } else {
+        const items = parseAnimeListFromHtml(String(resp.data || ''));
+        if (items.length > 0) return items;
+      }
+    } catch (error: any) {
+      console.warn('[Scraper] searchAnime upstream failed:', error?.message || '');
     }
-    return items;
-  } catch (error: any) {
-    console.warn('[Scraper] searchAnime upstream failed:', error?.message || '');
-    const q = query.toLowerCase();
-    return [...FALLBACK_SERIES, ...FALLBACK_MOVIES, ...FALLBACK_CARTOONS].filter(
-      item => item.title && item.title.toLowerCase().includes(q)
-    );
   }
+
+  const aniResults = await searchAniList(clean, page, 18);
+  if (aniResults.length > 0) return aniResults;
+
+  const q = clean.toLowerCase();
+  return [...FALLBACK_SERIES, ...FALLBACK_POPULAR, ...FALLBACK_MOVIES, ...FALLBACK_CARTOONS].filter(
+    item => item.title && item.title.toLowerCase().includes(q)
+  );
 }
 
 export function parsePosterFromHtml(html: string, baseUrl: string): string | null {
@@ -565,37 +606,39 @@ export async function fetchAnimeDetails(params: { url: string; postId: number; s
   }
 
   let html = '';
-  try {
-    const pageResp = await http.get(url, { responseType: 'text' });
-    html = String(pageResp.data || '');
-  } catch (err: any) {
-    console.warn(`[Scraper] Failed to fetch series page for ${url}:`, err?.message || '');
+  if (!isUpstreamBlocked() && /^https?:\/\//i.test(url)) {
+    try {
+      const pageResp = await http.get(url, { responseType: 'text' });
+      if (isChallengeResponse(pageResp.data, pageResp.status)) {
+        markUpstreamBlocked('fetchAnimeDetails');
+      } else {
+        html = String(pageResp.data || '');
+      }
+    } catch (err: any) {
+      console.warn(`[Scraper] Failed to fetch series page for ${url}:`, err?.message || '');
+    }
   }
 
-  if (!html || html.includes('Just a moment...')) {
-    console.warn(`[Scraper] Upstream challenged, generating safe fallback details for ${slug}`);
+  if (!html || isChallengeResponse(html)) {
+    const aniDetails = await fetchAniListDetails(slug);
+    if (aniDetails) return aniDetails;
+
     const formattedTitle = slug
       .split('-')
+      .filter(Boolean)
       .map(w => w.charAt(0).toUpperCase() + w.slice(1))
-      .join(' ') + ' (Hindi Dub)';
-
-    const defaultEpisodes: EpisodeItem[] = Array.from({ length: 12 }, (_, i) => ({
-      number: String(i + 1),
-      title: `Episode ${i + 1}`,
-      url: `${url.replace(/\/$/, '')}/episode-${i + 1}/`,
-      poster: null,
-    }));
+      .join(' ');
 
     return {
-      title: formattedTitle,
+      title: formattedTitle || 'Anime',
       url,
       postId: 0,
-      episodes: defaultEpisodes,
-      seasons: [{ season: 1, label: 'Season 1' }],
-      synopsis: 'Watch this popular anime series in Hindi dub and sub with high-definition playback.',
-      genres: ['Action', 'Adventure', 'Hindi Anime'],
+      episodes: [],
+      seasons: [{ season: 1, label: 'Season 1', nonRegional: false }],
+      synopsis: 'Details are temporarily unavailable while the upstream source is unreachable.',
+      genres: ['Anime'],
       status: 'Ongoing',
-      year: 2024,
+      year: new Date().getFullYear(),
       totalSeasons: 1,
       poster: null,
       image: null,
@@ -850,72 +893,52 @@ export async function fetchMoviesList(page: number, query?: string): Promise<Ani
     return cached.data;
   }
 
-  await refreshDynamicConfig();
   let items: SeriesListItem[] = [];
 
-  try {
-    if (query && query.trim().length > 0) {
-      console.log(`Fetching movies with query: ${query}`);
-      const axios = (await import('axios')).default;
-      const { data: html } = await axios.get(`${BASE}/?s=${encodeURIComponent(query)}`, {
-        headers: { 'User-Agent': 'Mozilla/5.0' }, timeout: 20000,
-      });
-      const all = parseAnimeListFromHtml(String(html));
-      items = all.filter((i) => /\/movies\//i.test(i.url));
-      console.log(`Query search found ${all.length} total items, ${items.length} movies`);
-    } else {
-      console.log(`Fetching movies page ${page}`);
-      const candidates: string[] = [];
-      if (page <= 1) candidates.push(`${BASE}/movies/`);
-      candidates.push(`${BASE}/movies/page/${page}/`);
-
-      console.log(`Trying URLs: ${candidates.join(', ')}`);
-
-      for (const url of candidates) {
-        try {
-          console.log(`Attempting to fetch: ${url}`);
-          const resp = await http.get(url, { responseType: 'text' });
-          const html = String(resp.data || '');
-          console.log(`Got response from ${url}, HTML length: ${html.length}`);
-
-          const parsed = parseAnimeListFromHtml(html).filter((i) => /\/movies\//i.test(i.url));
-          console.log(`Parsed ${parsed.length} movies from ${url}`);
-
-          if (parsed.length) {
-            items = parsed;
-            break;
-          }
-        } catch (err: any) {
-          console.warn(`[Scraper] Failed to fetch ${url}:`, err?.message || '');
+  if (!isUpstreamBlocked()) {
+    await refreshDynamicConfig();
+    try {
+      if (query && query.trim().length > 0) {
+        const resp = await http.get(`${BASE}/`, { params: { s: query.trim() }, responseType: 'text' });
+        if (isChallengeResponse(resp.data, resp.status)) {
+          markUpstreamBlocked('fetchMoviesList:search');
+        } else {
+          items = parseAnimeListFromHtml(String(resp.data || '')).filter((i) => /\/movies\//i.test(i.url));
         }
-      }
+      } else {
+        const candidates: string[] = [];
+        if (page <= 1) candidates.push(`${BASE}/movies/`);
+        candidates.push(`${BASE}/movies/page/${page}/`);
 
-      // Fallback: if no movies found from dedicated pages, try main page
-      if (items.length === 0) {
-        try {
-          const mainResp = await http.get(`${BASE}/`, { responseType: 'text' });
-          const mainHtml = String(mainResp.data || '');
-          if (!mainHtml.includes('Just a moment...')) {
-            const mainParsed = parseAnimeListFromHtml(mainHtml).filter((i) => /\/movies\//i.test(i.url));
-            if (mainParsed.length > 0) {
-              items = mainParsed;
+        for (const url of candidates) {
+          try {
+            const resp = await http.get(url, { responseType: 'text' });
+            if (isChallengeResponse(resp.data, resp.status)) {
+              markUpstreamBlocked('fetchMoviesList');
+              break;
             }
+            const parsed = parseAnimeListFromHtml(String(resp.data || '')).filter((i) => /\/movies\//i.test(i.url));
+            if (parsed.length) {
+              items = parsed;
+              break;
+            }
+          } catch (err: any) {
+            console.warn(`[Scraper] Failed to fetch ${url}:`, err?.message || '');
           }
-        } catch (err: any) {
-          console.warn('[Scraper] Fallback main page fetch failed for movies:', err?.message || '');
         }
       }
+    } catch (err: any) {
+      console.warn('[Scraper] Error in fetchMoviesList:', err?.message || '');
     }
-  } catch (err: any) {
-    console.warn('[Scraper] Error in fetchMoviesList:', err?.message || '');
-    return { page, items: FALLBACK_MOVIES };
   }
 
-  if (items.length === 0) {
-    console.warn('[Scraper] Upstream returned 0 movies, serving fallback movies catalog');
-    items = FALLBACK_MOVIES;
-  } else {
+  if (items.length > 0) {
     items = await enrichSeriesPosters(items);
+  } else {
+    const ani = await fetchAniListMovies(page, 12, query);
+    items = ani.items.length > 0
+      ? ani.items
+      : (query ? FALLBACK_MOVIES.filter((m) => (m.title || '').toLowerCase().includes(query.toLowerCase())) : FALLBACK_MOVIES);
   }
 
   const result: AnimeListResponse = { page, items };
@@ -926,25 +949,51 @@ export async function fetchMoviesList(page: number, query?: string): Promise<Ani
 }
 
 export async function fetchMovieDetails(url: string): Promise<AnimeDetailsResponse> {
-  const pageResp = await http.get(url);
-  const html = pageResp.data as string;
-  const $ = cheerio.load(html);
-  const poster = parsePosterFromHtml(html, url);
-  const meta = parseMetaFromHtml(html);
-  // Try to extract players directly from movie page
-  const players = extractPlayersFromHtml(html, url);
-  const episodes: EpisodeItem[] = [{ title: 'Full Movie', url, number: null, poster }];
+  const slug = url.split('/').filter(Boolean).pop() || '';
+
+  if (!isUpstreamBlocked() && /^https?:\/\//i.test(url)) {
+    try {
+      const pageResp = await http.get(url, { responseType: 'text' });
+      if (isChallengeResponse(pageResp.data, pageResp.status)) {
+        markUpstreamBlocked('fetchMovieDetails');
+      } else {
+        const html = String(pageResp.data || '');
+        const $ = cheerio.load(html);
+        const poster = parsePosterFromHtml(html, url);
+        const meta = parseMetaFromHtml(html);
+        const players = extractPlayersFromHtml(html, url);
+        const episodes: EpisodeItem[] = [{ title: 'Full Movie', url, number: null, poster }];
+        return {
+          url,
+          title: $('h1').text().trim() || slug,
+          image: poster || "",
+          postId: 0,
+          season: null,
+          seasons: [],
+          episodes,
+          poster,
+          ...meta,
+          players,
+        } as AnimeDetailsResponse;
+      }
+    } catch (err: any) {
+      console.warn(`[Scraper] fetchMovieDetails failed for ${url}:`, err?.message || '');
+    }
+  }
+
+  const aniDetails = await fetchAniListDetails(slug);
+  if (aniDetails) return aniDetails;
+
   return {
     url,
-    title: $('h1').text().trim(),
-    image: poster || "",
+    title: slug.split('-').filter(Boolean).map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ') || 'Movie',
+    image: '',
     postId: 0,
     season: null,
     seasons: [],
-    episodes,
-    poster,
-    ...meta,
-    players,
+    episodes: [],
+    poster: null,
+    players: [],
   } as AnimeDetailsResponse;
 }
 
@@ -1037,34 +1086,32 @@ export async function fetchLetterList(letter: string, page: number = 1): Promise
     return cached.data;
   }
 
-  await refreshDynamicConfig();
-  console.log(`Fetching letter list - Letter: ${letter}, Page: ${page}`);
-
   let items: SeriesListItem[] = [];
 
-  try {
-    const safeLetter = encodeURIComponent(letter);
-    const letterUrl = `${BASE}/letter/${safeLetter}/`;
-    const pageUrl = page > 1 ? `${letterUrl}page/${page}/` : letterUrl;
-
-    console.log(`Fetching letter page: ${pageUrl}`);
-
-    const pageResp = await http.get(pageUrl, { responseType: 'text' });
-    const pageHtml = String(pageResp.data || '');
-    items = parseAnimeListFromHtml(pageHtml);
-    console.log(`Page ${page} found ${items.length} items for letter ${letter}`);
-
-  } catch (err: any) {
-    console.warn(`Failed to fetch letter page ${page}:`, err?.message || '');
+  if (!isUpstreamBlocked()) {
+    await refreshDynamicConfig();
+    try {
+      const safeLetter = encodeURIComponent(letter);
+      const letterUrl = `${BASE}/letter/${safeLetter}/`;
+      const pageUrl = page > 1 ? `${letterUrl}page/${page}/` : letterUrl;
+      const pageResp = await http.get(pageUrl, { responseType: 'text' });
+      if (isChallengeResponse(pageResp.data, pageResp.status)) {
+        markUpstreamBlocked('fetchLetterList');
+      } else {
+        items = parseAnimeListFromHtml(String(pageResp.data || ''));
+      }
+    } catch (err: any) {
+      console.warn(`Failed to fetch letter page ${page}:`, err?.message || '');
+    }
   }
 
-  console.log(`Final letter items count: ${items.length}`);
-
-  if (items.length === 0) {
-    console.warn(`No content found for letter ${letter}`);
+  if (items.length > 0) {
+    items = await enrichSeriesPosters(items);
+  } else {
+    const ani = await fetchAniListByLetter(letter, page, 18);
+    items = ani.items;
   }
 
-  items = await enrichSeriesPosters(items);
   const result: AnimeListResponse = { page, items };
   if (items.length > 0) {
     listMemoryCache.set(cacheKey, { data: result, expiresAt: Date.now() + LIST_CACHE_TTL_MS });
@@ -1079,49 +1126,44 @@ export async function fetchCartoonList(page: number = 1, query: string = ''): Pr
     return cached.data;
   }
 
-  await refreshDynamicConfig();
-  console.log(`Fetching cartoon list - Page: ${page}, Query: ${query}`);
-
   let items: SeriesListItem[] = [];
 
-  try {
-    if (query) {
-      const searchUrl = `${BASE}/?s=${encodeURIComponent(query)}&post_type=post`;
-      const searchResp = await http.get(searchUrl, { responseType: 'text' });
-      const searchHtml = String(searchResp.data || '');
-
-      if (!searchHtml.includes('Just a moment...')) {
-        const allResults = parseAnimeListFromHtml(searchHtml);
-        items = allResults.filter((item) =>
-          item.url.includes('/cartoon/') ||
-          (item.title && item.title.toLowerCase().includes('cartoon')) ||
-          (item.title && item.title.toLowerCase().includes('animation'))
-        );
-      }
-    } else {
-      const cartoonUrl = `${BASE}/category/cartoon/`;
-      const targetUrl = page > 1 ? `${cartoonUrl}page/${page}/` : cartoonUrl;
-      try {
-        const resp = await http.get(targetUrl, { responseType: 'text' });
-        const html = String(resp.data || '');
-        if (!html.includes('Just a moment...')) {
-          items = parseAnimeListFromHtml(html);
+  if (!isUpstreamBlocked()) {
+    await refreshDynamicConfig();
+    try {
+      if (query) {
+        const searchResp = await http.get(`${BASE}/`, { params: { s: query, post_type: 'post' }, responseType: 'text' });
+        if (isChallengeResponse(searchResp.data, searchResp.status)) {
+          markUpstreamBlocked('fetchCartoonList:search');
+        } else {
+          items = parseAnimeListFromHtml(String(searchResp.data || '')).filter((item) =>
+            item.url.includes('/cartoon/') ||
+            (item.title && item.title.toLowerCase().includes('cartoon')) ||
+            (item.title && item.title.toLowerCase().includes('animation'))
+          );
         }
-      } catch (err: any) {
-        console.warn(`Failed to fetch cartoon page ${page}:`, err?.message || '');
+      } else {
+        const cartoonUrl = `${BASE}/category/cartoon/`;
+        const targetUrl = page > 1 ? `${cartoonUrl}page/${page}/` : cartoonUrl;
+        const resp = await http.get(targetUrl, { responseType: 'text' });
+        if (isChallengeResponse(resp.data, resp.status)) {
+          markUpstreamBlocked('fetchCartoonList');
+        } else {
+          items = parseAnimeListFromHtml(String(resp.data || ''));
+        }
       }
+    } catch (err: any) {
+      console.warn('Error in fetchCartoonList:', err?.message || '');
     }
-  } catch (err: any) {
-    console.warn('Error in fetchCartoonList:', err?.message || '');
   }
 
-  if (items.length === 0) {
-    console.warn('[Scraper] Serving fallback cartoons');
-    items = query
-      ? FALLBACK_CARTOONS.filter(c => c.title && c.title.toLowerCase().includes(query.toLowerCase()))
-      : FALLBACK_CARTOONS;
-  } else {
+  if (items.length > 0) {
     items = await enrichSeriesPosters(items);
+  } else {
+    const ani = await fetchAniListFamily(page, 12, query);
+    items = ani.items.length > 0
+      ? ani.items
+      : (query ? FALLBACK_CARTOONS.filter(c => c.title && c.title.toLowerCase().includes(query.toLowerCase())) : FALLBACK_CARTOONS);
   }
 
   const result: AnimeListResponse = { page, items };
@@ -1191,47 +1233,43 @@ export async function fetchOngoingSeries(page: number = 1, query: string = ''): 
     return cached.data;
   }
 
-  console.log(`Fetching ongoing series - Page: ${page}, Query: ${query}`);
-
   let items: SeriesListItem[] = [];
 
-  try {
-    if (query) {
-      const searchUrl = `${BASE}/?s=${encodeURIComponent(query)}&post_type=post`;
-      const searchResp = await http.get(searchUrl, { responseType: 'text' });
-      const searchHtml = String(searchResp.data || '');
-      if (!searchHtml.includes('Just a moment...')) {
-        const allResults = parseAnimeListFromHtml(searchHtml);
-        items = allResults.filter((item) =>
-          item.url.includes('/status/ongoing/') ||
-          (item.title && item.title.toLowerCase().includes('ongoing')) ||
-          (item.title && item.title.toLowerCase().includes('airing'))
-        );
-      }
-    } else {
-      const ongoingUrl = `${BASE}/category/status/ongoing/`;
-      const targetUrl = page > 1 ? `${ongoingUrl}page/${page}/` : ongoingUrl;
-      try {
-        const resp = await http.get(targetUrl, { responseType: 'text' });
-        const html = String(resp.data || '');
-        if (!html.includes('Just a moment...')) {
-          items = parseAnimeListFromHtml(html);
+  if (!isUpstreamBlocked()) {
+    try {
+      if (query) {
+        const searchResp = await http.get(`${BASE}/`, { params: { s: query, post_type: 'post' }, responseType: 'text' });
+        if (isChallengeResponse(searchResp.data, searchResp.status)) {
+          markUpstreamBlocked('fetchOngoingSeries:search');
+        } else {
+          items = parseAnimeListFromHtml(String(searchResp.data || '')).filter((item) =>
+            item.url.includes('/status/ongoing/') ||
+            (item.title && item.title.toLowerCase().includes('ongoing')) ||
+            (item.title && item.title.toLowerCase().includes('airing'))
+          );
         }
-      } catch (err: any) {
-        console.warn(`Failed to fetch ongoing series page ${page}:`, err?.message || '');
+      } else {
+        const ongoingUrl = `${BASE}/category/status/ongoing/`;
+        const targetUrl = page > 1 ? `${ongoingUrl}page/${page}/` : ongoingUrl;
+        const resp = await http.get(targetUrl, { responseType: 'text' });
+        if (isChallengeResponse(resp.data, resp.status)) {
+          markUpstreamBlocked('fetchOngoingSeries');
+        } else {
+          items = parseAnimeListFromHtml(String(resp.data || ''));
+        }
       }
+    } catch (err: any) {
+      console.warn('Error in fetchOngoingSeries:', err?.message || '');
     }
-  } catch (err: any) {
-    console.warn('Error in fetchOngoingSeries:', err?.message || '');
   }
 
-  if (items.length === 0) {
-    console.warn('[Scraper] Serving fallback ongoing series');
-    items = query
-      ? FALLBACK_ONGOING.filter(item => item.title && item.title.toLowerCase().includes(query.toLowerCase()))
-      : FALLBACK_ONGOING;
-  } else {
+  if (items.length > 0) {
     items = await enrichSeriesPosters(items);
+  } else {
+    const ani = await fetchAniListOngoing(page, 12, query);
+    items = ani.items.length > 0
+      ? ani.items
+      : (query ? FALLBACK_ONGOING.filter(item => item.title && item.title.toLowerCase().includes(query.toLowerCase())) : FALLBACK_ONGOING);
   }
 
   const result: AnimeListResponse = { page, items };
@@ -1290,8 +1328,17 @@ export async function fetchUpcomingEpisodes(): Promise<{
     url: string;
   }>;
 }> {
+  // Always fast, reliable, live upcoming airing countdowns via AniList GraphQL
+  const aniUpcoming = await fetchAniListUpcoming(12);
+  if (aniUpcoming.episodes.length > 0) {
+    return aniUpcoming;
+  }
+
+  if (isUpstreamBlocked()) {
+    return { episodes: [] };
+  }
+
   await refreshDynamicConfig();
-  console.log('Fetching upcoming episodes data from Jikan API');
   const targetUrl = 'https://api.jikan.moe/v4/seasons/upcoming?limit=20';
 
   try {
@@ -1299,11 +1346,10 @@ export async function fetchUpcomingEpisodes(): Promise<{
       fetchAvailableSlugs(),
       http.get(targetUrl)
     ]);
-    
+
     const episodes = (data.data || []).map((item: any) => {
       const airedDate = item.aired?.from ? new Date(item.aired.from) : null;
       const countdown = airedDate ? Math.floor(airedDate.getTime() / 1000) : 0;
-      
       const slug = (item.title || 'Unknown Anime')
         .toLowerCase()
         .replace(/[^a-z0-9\s-]/g, '')
@@ -1311,20 +1357,18 @@ export async function fetchUpcomingEpisodes(): Promise<{
         .replace(/-+/g, '-')
         .trim();
 
-      // Only include if available on site
-      if (!availableSlugs.has(slug)) return null;
+      if (availableSlugs.size > 0 && !availableSlugs.has(slug)) return null;
 
       return {
         id: item.mal_id.toString(),
         title: item.title,
         image: item.images?.webp?.large_image_url || item.images?.jpg?.large_image_url || '',
         episode: item.type || 'Upcoming',
-        countdown: countdown,
-        url: `/watch?slug=${slug}`
+        countdown,
+        url: `/title/${slug}`
       };
     }).filter((ep: any) => ep !== null);
 
-    console.log(`Filtered: Showing ${episodes.length} of ${data.data?.length || 0} upcoming episodes`);
     return { episodes };
   } catch (error: any) {
     console.warn('Error fetching upcoming episodes from Jikan:', error?.message || '');
@@ -1348,6 +1392,15 @@ export async function fetchTMDBDetails(type: 'tv' | 'movie', id: number | string
 }
 
 export async function fetchRegionalSchedule(): Promise<ScheduleDay[]> {
+  const aniSchedule = await fetchAniListSchedule();
+  if (aniSchedule.length > 0 && aniSchedule.some((d) => d.count > 0)) {
+    return aniSchedule;
+  }
+
+  if (isUpstreamBlocked()) {
+    return aniSchedule;
+  }
+
   await refreshDynamicConfig();
   console.log('Fetching regional schedule from AniSchedule (RockinChaos)');
   const dubUrl = 'https://raw.githubusercontent.com/RockinChaos/AniSchedule/master/raw/dub-schedule.json';
@@ -1508,20 +1561,23 @@ export async function searchTMDB(query: string, type: 'tv' | 'movie' = 'tv'): Pr
 }
 
 export async function fetchFreshDrops(): Promise<SeriesListItem[]> {
-  await refreshDynamicConfig();
-  console.log('Fetching fresh drops from homepage widget');
-  try {
-    const { data } = await http.get(BASE, { responseType: 'text' });
-    const html = String(data || '');
-    if (!html.includes('Just a moment...')) {
-      const items = parseFreshDropsFromHtml(html);
-      if (items.length > 0) return items;
+  if (!isUpstreamBlocked()) {
+    await refreshDynamicConfig();
+    try {
+      const resp = await http.get(BASE, { responseType: 'text' });
+      if (isChallengeResponse(resp.data, resp.status)) {
+        markUpstreamBlocked('fetchFreshDrops');
+      } else {
+        const items = parseFreshDropsFromHtml(String(resp.data || ''));
+        if (items.length > 0) return items;
+      }
+    } catch (error: any) {
+      console.warn('fetchFreshDrops failed, returning AniList latest:', error?.message || '');
     }
-    return FALLBACK_ONGOING.slice(0, 8);
-  } catch (error: any) {
-    console.warn('fetchFreshDrops failed, returning fallback:', error?.message || '');
-    return FALLBACK_ONGOING.slice(0, 8);
   }
+
+  const ani = await fetchAniListOngoing(1, 10);
+  return ani.items.length > 0 ? ani.items : FALLBACK_ONGOING.slice(0, 8);
 }
 
 export function parseFreshDropsFromHtml(html: string): SeriesListItem[] {

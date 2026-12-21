@@ -35,8 +35,8 @@ async function findMovieBySlug(slug: string): Promise<{ url: string; postId?: nu
     // fallback to direct construction if search fails
     const movieUrl = `${BASE}/movies/${slug}/`;
     return { url: movieUrl, postId: undefined };
-  } catch (error) {
-    console.error('Error finding movie by slug:', error);
+  } catch (error: any) {
+    console.warn('Warning finding movie by slug:', error?.message || '');
     return { url: `${BASE}/movies/${slug}/`, postId: undefined };
   }
 }
@@ -61,7 +61,7 @@ export default async function MovieDetailsPage({
     notFound();
   }
 
-  const title = decodeURIComponent(data.url.split('/').filter(Boolean).pop() || slug);
+  const title = data.title || decodeURIComponent(data.url.split('/').filter(Boolean).pop() || slug);
 
   // Prepare smart buttons for DetailsHeader
   const smartButtons = [

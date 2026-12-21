@@ -120,19 +120,22 @@ export default function HeroBanner({ initialItems }: HeroBannerProps) {
           }`}
           aria-hidden="true"
         >
-          <Image
-            src={slide.backdropUrl}
-            alt=""
-            fill
-            priority={i === 0}
-            sizes="100vw"
-            style={{ 
-              objectFit: "cover", 
-              objectPosition: "center 20%",
-              transform: `translateY(${scrollProgress * 80}px) scale(${1 + scrollProgress * 0.1})`,
-              filter: `brightness(${1 - scrollProgress * 0.5})`
-            }}
-          />
+          {slide.backdropUrl && (
+            <Image
+              src={slide.backdropUrl}
+              alt=""
+              fill
+              unoptimized
+              priority={i === 0}
+              sizes="100vw"
+              style={{
+                objectFit: "cover",
+                objectPosition: "center 20%",
+                transform: `translateY(${scrollProgress * 80}px) scale(${1 + scrollProgress * 0.1})`,
+                filter: `brightness(${1 - scrollProgress * 0.5})`
+              }}
+            />
+          )}
         </div>
       ))}
 
@@ -177,11 +180,11 @@ export default function HeroBanner({ initialItems }: HeroBannerProps) {
 
         {/* CTA Buttons */}
         <div className="hero-cta-row">
-          <Link href={item.watchUrl} className="hero-btn-primary">
+          <Link href={item.watchUrl} prefetch={false} className="hero-btn-primary">
             <PlayIcon />
             Watch Now
           </Link>
-          <Link href={item.titleUrl} className="hero-btn-secondary">
+          <Link href={item.titleUrl} prefetch={false} className="hero-btn-secondary">
             More Info
           </Link>
         </div>
@@ -211,13 +214,16 @@ export default function HeroBanner({ initialItems }: HeroBannerProps) {
               onClick={() => goTo(i)}
             >
               <div className="hero-dot-thumb">
-                <Image
-                  src={slide.posterUrl}
-                  alt={slide.title}
-                  fill
-                  sizes="56px"
-                  style={{ objectFit: "cover" }}
-                />
+                {slide.posterUrl && (
+                  <Image
+                    src={slide.posterUrl}
+                    alt={slide.title}
+                    fill
+                    unoptimized
+                    sizes="56px"
+                    style={{ objectFit: "cover" }}
+                  />
+                )}
               </div>
               <span className="hero-dot-label">{slide.title}</span>
             </button>

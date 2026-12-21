@@ -116,7 +116,10 @@ export default function UpcomingEpisodesGrid() {
       <div className="flex gap-4 overflow-x-auto scrollbar-hide scroll-smooth pb-4">
         {episodes.map((episode) => {
           const { timeText, isPast } = formatCountdown(episode.countdown);
-          const imageSrc = episode.image.startsWith('data:') ? episode.image : `/api/image?src=${encodeURIComponent(episode.image.startsWith('//') ? `https:${episode.image}` : episode.image)}`;
+          const rawImg = episode.image.startsWith('//') ? `https:${episode.image}` : episode.image;
+          const imageSrc = rawImg.startsWith('data:') || /anilist\.co|jikan|myanimelist\.net|tmdb\.org/i.test(rawImg)
+            ? rawImg
+            : `/api/image?src=${encodeURIComponent(rawImg)}`;
           return (
             <div key={episode.id} className="flex-shrink-0 w-40 md:w-52 pr-6 group">
               <AnimeLink seriesUrl={episode.url} className="block space-y-4">

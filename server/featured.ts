@@ -1,4 +1,5 @@
-import { fetchAnimeList, searchTMDB, fetchAnimeDetails } from "./scraper";
+import { fetchAnimeList, searchTMDB, fetchAnimeDetails, isUpstreamBlocked } from "./scraper";
+import { fetchAniListFeatured } from "@/lib/anilist";
 import { HeroItem } from "@/lib/heroData";
 import { FALLBACK_FEATURED } from "@/lib/fallbackCatalog";
 
@@ -17,48 +18,64 @@ function cleanTitle(text: string): string {
 
 export async function getFeaturedAnime(): Promise<HeroItem[]> {
   try {
-    const popularData = await fetchAnimeList(3);
-    const rawItems = popularData.items?.slice(0, 6) || [];
+    // If upstream is Cloudflare-blocked, serve live AniList featured directly
+    if (isUpstreamBlocked()) {
+      const ani = await fetchAniListFeatured(6);
+      return ani.length > 0 ? ani : FALLBACK_FEATURED;
+    }
 
+    const popularData = await fetchAnimeList(3);
+    // If fetchAnimeList itself triggered the circuit breaker and fell back to AniList,
+    // fetch rich banner hero items from AniList directly instead of hammering upstream 6x.
+    if (isUpstreamBlocked()) {
+      const ani = await fetchAniListFeatured(6);
+      return ani.length > 0 ? ani : FALLBACK_FEATURED;
+    }
+
+    const rawItems = popularData.items?.slice(0, 6) || [];
     if (rawItems.length === 0) {
-      return FALLBACK_FEATURED;
+      const ani = await fetchAniListFeatured(6);
+      return ani.length > 0 ? ani : FALLBACK_FEATURED;
     }
 
     const heroItems: HeroItem[] = (await Promise.all(
       rawItems.map(async (item): Promise<HeroItem | null> => {
         if (!item.title || !item.url) return null;
         try {
-          const details = await fetchAnimeDetails({ 
-            url: item.url, 
-            postId: item.postId || 0 
+          const details = await fetchAnimeDetails({
+            url: item.url,
+            postId: item.postId || 0
           });
-
-          if (!details.episodes || details.episodes.length === 0) return null;
 
           const rawSlug = item.url.split('/').filter(Boolean).pop() || '';
           const slug = cleanTitle(rawSlug);
-          const tmdb = await searchTMDB(item.title, 'tv');
+          const tmdb = isUpstreamBlocked() ? null : await searchTMDB(item.title, 'tv');
+
+          const posterUrl = tmdb?.poster_path
+            ? `https://image.tmdb.org/t/p/w342${tmdb.poster_path}`
+            : details.poster || item.image || '';
+          const backdropUrl = tmdb?.backdrop_path
+            ? `https://image.tmdb.org/t/p/original${tmdb.backdrop_path}`
+            : posterUrl;
+
+          if (!posterUrl && !backdropUrl) return null;
 
           return {
             id: slug,
-            title: cleanTitle(tmdb?.name || item.title),
-            slug: slug,
-            backdropUrl: tmdb?.backdrop_path 
-              ? `https://image.tmdb.org/t/p/original${tmdb.backdrop_path}` 
-              : 'https://images.unsplash.com/photo-1578632738980-307137ce8706?q=80&w=2000',
-            posterUrl: tmdb?.poster_path 
-              ? `https://image.tmdb.org/t/p/w342${tmdb.poster_path}` 
-              : item.image || '',
-            description: tmdb?.overview 
+            title: cleanTitle(tmdb?.name || details.title || item.title),
+            slug,
+            backdropUrl,
+            posterUrl,
+            description: tmdb?.overview
               ? (tmdb.overview.length > 120 ? tmdb.overview.substring(0, 117) + '...' : tmdb.overview)
-              : 'Explore the latest episodes of this popular series.',
-            genres: tmdb?.genres?.map((g: { name: string }) => g.name).slice(0, 3) || ['Anime', 'Trending'],
-            year: tmdb?.first_air_date ? new Date(tmdb.first_air_date).getFullYear() : 2024,
-            episodeCount: tmdb?.number_of_episodes || details.episodes.length,
+              : (details.synopsis ? details.synopsis.slice(0, 137) + (details.synopsis.length > 137 ? '...' : '') : 'Explore the latest episodes of this popular series.'),
+            genres: tmdb?.genres?.map((g: { name: string }) => g.name).slice(0, 3) || details.genres?.slice(0, 3) || ['Anime', 'Trending'],
+            year: tmdb?.first_air_date ? new Date(tmdb.first_air_date).getFullYear() : (details.year || new Date().getFullYear()),
+            episodeCount: tmdb?.number_of_episodes || details.episodes?.length || 12,
             badge: 'POPULAR',
-            watchUrl: `/watch/${encodeURIComponent(item.url.split('/').filter(Boolean).pop() || '')}`,
+            watchUrl: `/title/${encodeURIComponent(slug)}`,
             titleUrl: `/title/${encodeURIComponent(slug)}`,
-            rating: tmdb?.vote_average ? tmdb.vote_average.toFixed(1) : undefined
+            rating: tmdb?.vote_average ? tmdb.vote_average.toFixed(1) : (details.rating ? (details.rating * 2).toFixed(1) : undefined)
           };
         } catch {
           return null;
@@ -68,8 +85,12 @@ export async function getFeaturedAnime(): Promise<HeroItem[]> {
     .filter((item): item is HeroItem => item !== null)
     .slice(0, 6);
 
-    return heroItems.length > 0 ? heroItems : FALLBACK_FEATURED;
+    if (heroItems.length > 0) return heroItems;
+
+    const ani = await fetchAniListFeatured(6);
+    return ani.length > 0 ? ani : FALLBACK_FEATURED;
   } catch {
-    return FALLBACK_FEATURED;
+    const ani = await fetchAniListFeatured(6);
+    return ani.length > 0 ? ani : FALLBACK_FEATURED;
   }
 }

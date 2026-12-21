@@ -36,22 +36,34 @@ export default function NewAnimeCard({
   const [imageLoaded, setImageLoaded] = useState(false);
   const [imageError, setImageError] = useState(false);
 
-  // Generate the new slug-based URL
-  const titleUrl = title ? createTitleUrl(title, postId) : url;
+  // Prefer the slug already present in url so titles with "(Hindi Dubbed)" don't break lookup
+  const extractedSlug = (() => {
+    try {
+      const path = url.startsWith("http") ? new URL(url).pathname : url;
+      const parts = path.split("/").filter(Boolean);
+      return parts.length > 0 ? parts[parts.length - 1] : "";
+    } catch {
+      return "";
+    }
+  })();
+  const isMovie = /\/movies\//i.test(url);
+  const titleUrl = extractedSlug
+    ? (isMovie ? `/movies/${extractedSlug}` : `/title/${extractedSlug}`)
+    : (title ? createTitleUrl(title, postId) : url);
+
+  const showSkeleton = Boolean(image) && !imageLoaded && !imageError;
 
   return (
     <div className="group relative cursor-pointer font-sans animate-in fade-in duration-300">
-      <Link href={titleUrl} className="block">
+      <Link href={titleUrl} prefetch={false} className="block">
         {/* Thumbnail Stack */}
         <div className="relative aspect-[2/3] overflow-hidden rounded-md bg-bg-surface border border-border-subtle transition-colors group-hover:border-border-medium">
-          {/* Skeleton Shimmer Underlay - Visible while live image loads */}
-          <div 
-            className={`absolute inset-0 bg-bg-elevated skeleton-shimmer transition-opacity duration-500 ${
-              imageLoaded ? "opacity-0 pointer-events-none" : "opacity-100"
-            }`}
-          >
-            <div className="absolute inset-0 bg-gradient-to-t from-bg-base/80 via-transparent to-transparent" />
-          </div>
+          {/* Skeleton Shimmer Underlay - Hidden once image loads or errors */}
+          {showSkeleton && (
+            <div className="absolute inset-0 bg-bg-elevated skeleton-shimmer transition-opacity duration-500">
+              <div className="absolute inset-0 bg-gradient-to-t from-bg-base/80 via-transparent to-transparent" />
+            </div>
+          )}
 
           {image && !imageError ? (
             <Image
@@ -59,17 +71,17 @@ export default function NewAnimeCard({
               alt={title || "Anime"}
               fill
               className={`object-cover transition-all duration-500 ease-out group-hover:opacity-85 ${
-                imageLoaded ? "opacity-100 scale-100 blur-0" : "opacity-0 scale-95 blur-sm"
+                imageLoaded ? "opacity-100 scale-100" : "opacity-0 scale-95"
               }`}
               onLoad={() => setImageLoaded(true)}
               onError={() => setImageError(true)}
               unoptimized
             />
           ) : (
-            <div className="w-full h-full flex items-center justify-center bg-bg-elevated">
-              <svg className="w-8 h-8 text-content-tertiary/40" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" />
-              </svg>
+            <div className="w-full h-full flex flex-col items-center justify-center p-3 text-center bg-gradient-to-b from-bg-elevated to-bg-surface">
+              <span className="text-[11px] font-semibold text-content-secondary line-clamp-3">
+                {title || "Anime"}
+              </span>
             </div>
           )}
 

@@ -77,6 +77,7 @@ type EpisodeItem = { number?: string | null; title?: string | null; url: string 
 type SeasonItem = { season: number | string; label: string; nonRegional: boolean };
 type AnimeDetailsResponse = {
   url: string;
+  title?: string;
   postId: number;
   season?: number | null;
   seasons: SeasonItem[];
@@ -129,10 +130,8 @@ async function findAnimeBySlug(slug: string): Promise<{ url: string; postId?: nu
     }
 
     if (match) {
-      console.log(`findAnimeBySlug: Found match: ${match.url}`);
       const isMovieByUrl = /\/movies\//i.test(match.url);
-      const isMovieByTitle = /movie|film|ova|special|theatrical|cinema/i.test(match.title || '');
-      const isMovie = isMovieByUrl || isMovieByTitle;
+      const isMovie = isMovieByUrl;
       return { url: match.url, postId: match.postId, isMovie };
     }
 
@@ -140,21 +139,24 @@ async function findAnimeBySlug(slug: string): Promise<{ url: string; postId?: nu
     for (let page = 1; page <= 2; page++) {
       const response = await fetchAnimeList(page);
       const anime = response.items.find(item => {
+        const itemSlug = item.url.split('/').filter(Boolean).pop()?.toLowerCase();
+        if (itemSlug === slug.toLowerCase()) return true;
         if (!item.title) return false;
         const s = generateSlug(item.title);
         return s === slug.toLowerCase() || s === slug.replace(/pokmon/g, 'pokemon');
       });
-      
+
       if (anime) {
         const isMovie = /\/movies\//i.test(anime.url);
         return { url: anime.url, postId: anime.postId, isMovie };
       }
     }
-    
-    return null;
-  } catch (error) {
-    console.error('Error finding anime by slug:', error);
-    return null;
+
+    // 3. Always allow direct slug fallback so AniList details can resolve it
+    return { url: `/series/${slug}`, isMovie: false };
+  } catch (error: any) {
+    console.warn('Warning finding anime by slug:', error?.message || '');
+    return { url: `/series/${slug}`, isMovie: false };
   }
 }
 
@@ -202,7 +204,7 @@ export default async function TitlePage({
   console.log(`TitlePage: Selected season: ${selectedSeason}, Available seasons:`, data.seasons?.map(s => s.season));
 
   const episodes = data?.episodes || [];
-  const title = decodeURIComponent(data.url.split('/').filter(Boolean).pop() || slug);
+  const title = data.title || decodeURIComponent(data.url.split('/').filter(Boolean).pop() || slug);
   
   const breadcrumbSchema = {
     "@context": "https://schema.org",
